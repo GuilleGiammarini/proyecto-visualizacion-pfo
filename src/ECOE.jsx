@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import './ECOE.css'; // Todos los estilos, colores e impresión viven acá
+import TablaEspecificaciones from './TablaEspecificaciones';
 import {
   ResponsiveContainer,
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
@@ -8,10 +9,12 @@ import {
 } from 'recharts';
 
 const API_URL = "https://script.google.com/macros/s/AKfycby-qfURF_V4SjrHJIbr7_O-FVIm-QxUJf5nSwg3s5Lyx5as0o2jsEVQVfCSU751OprO-A/exec";
+const STORAGE_HISTORIAL_EVALUADOR = 'ecoe_respuestas_evaluador_v1';
 
 const UMBRAL_APROBACION_ESTACION = 60;
 const PORCENTAJE_MIN_ESTACIONES_APROBADAS = 0.70;
 const PROMEDIO_MIN_EXAMEN = 60;
+const ESTACION_CRITICA_OBLIGATORIA = 'MONITORIZACIÓN CONTINUA Y PCR';
 const ESCALA_ITEM_DEFAULT = 1;
 const NOTA_MAXIMA_ITEM = 1;
 
@@ -53,6 +56,9 @@ const normalizarTexto = (texto) => {
     .replace(/[\u0300-\u036f]/g, "");
 };
 
+const esEstacionCritica = (nombreEstacion) =>
+  normalizarTexto(nombreEstacion) === normalizarTexto(ESTACION_CRITICA_OBLIGATORIA);
+
 // Orden de los días que vienen de la hoja (Lunes → Domingo; mañana antes que tarde).
 // Soporta valores como "Miercoles", "Viernes mañana", "Sabado tarde", etc.
 const ORDEN_DIAS = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'];
@@ -71,6 +77,13 @@ const compararDias = (a, b) => {
   if (da !== db) return da - db;
   if (ta !== tb) return ta - tb;
   return a.localeCompare(b, 'es-AR', { numeric: true });
+};
+
+// Número de estación: el que figure en el nombre ("Estación 3 ...") o,
+// si no hay, su posición en la lista general.
+const numeroEstacion = (nombre, lista) => {
+  const m = normalizarTexto(nombre).match(/estacion\s*(?:n[°º]\s*)?(\d+)/);
+  return m ? Number(m[1]) : lista.indexOf(nombre) + 1;
 };
 
 const normalizarNota = (valor, maxIndice = 2) => {
@@ -207,13 +220,14 @@ const MembretePDF = () => (
 );
 
 function EncabezadoECOE({ vista, setVista, totalEstudiantes, totalEstaciones, esAdmin }) {
-  // El evaluador (no admin) solo ve el mapa de calor
+  // El evaluador (no admin) solo ve el mapa de evaluaciones
   const tabs = [
-    { id: 'mapa', label: 'Mapa de calor' },
+    { id: 'mapa', label: esAdmin ? 'Mapa de calor' : 'Estudiantes a evaluar' },
     ...(esAdmin
       ? [
           { id: 'analisis', label: 'Análisis de resultados' },
-          { id: 'portafolio', label: 'Portafolio de estudiante' }
+          { id: 'portafolio', label: 'Portafolio de estudiante' },
+          { id: 'especificaciones', label: 'Tabla de Especificaciones' }
         ]
       : [])
   ];
@@ -269,13 +283,6 @@ function TarjetaMetrica({ etiqueta, valor, detalle, acento }) {
 
 function VistaAnalisisResultados({ datosPorEstacion, resultadosMap, dniFiltro, listaEstudiantes, diaFiltro }) {
   const datosCalculados = useMemo(() => {
-    /*
-     * Las estaciones que aparecen en el análisis se determinan a partir
-     * de las estaciones asignadas al/los estudiante/s que quedan activos
-     * por los filtros.
-     *
-     * Esto hace que el radar no muestre estaciones de otros días.
-     */
     let estudiantesFiltrados = listaEstudiantes;
 
     if (dniFiltro) {
@@ -288,25 +295,18 @@ function VistaAnalisisResultados({ datosPorEstacion, resultadosMap, dniFiltro, l
       );
     }
 
-    // Sin filtros: comportamiento original, todas las estaciones.
     if (!dniFiltro && !diaFiltro) {
       return datosPorEstacion;
     }
 
-    // Determinamos las estaciones activas según los estudiantes que quedaron
-    // seleccionados. La fuente es estudiantesMap -> e.estaciones.
     const estacionesActivas = new Set(
       estudiantesFiltrados.flatMap((e) => e.estaciones || [])
     );
 
-    // Si se seleccionó un DNI que no pertenece al día seleccionado,
-    // no quedan estudiantes/estaciones activas.
     if (estudiantesFiltrados.length === 0) {
       return [];
     }
 
-    // Filtramos la estructura base para que RadarChart, BarChart y tabla
-    // trabajen únicamente con las estaciones correspondientes al filtro.
     const datosFiltrados = datosPorEstacion.filter((d) =>
       estacionesActivas.has(d.estacion)
     );
@@ -325,8 +325,6 @@ function VistaAnalisisResultados({ datosPorEstacion, resultadosMap, dniFiltro, l
       });
     }
 
-    // Filtro únicamente por día:
-    // agrupamos los resultados de todos los estudiantes de ese día.
     const dnisDelDia = new Set(estudiantesFiltrados.map((e) => e.dni));
 
     return datosFiltrados.map((d) => {
@@ -390,32 +388,31 @@ function VistaAnalisisResultados({ datosPorEstacion, resultadosMap, dniFiltro, l
     return conDatos.reduce((max, d) => (d.promedio > max.promedio ? d : max), conDatos[0]);
   }, [datosCalculados]);
 
-const tasaAprobacion = useMemo(() => {
-  const estacionesActivas = new Set(
-    datosCalculados.filter((d) => d.evaluados > 0).map((d) => d.estacion)
-  );
-  if (estacionesActivas.size === 0) return 0;
+  const tasaAprobacion = useMemo(() => {
+    const estacionesActivas = new Set(
+      datosCalculados.filter((d) => d.evaluados > 0).map((d) => d.estacion)
+    );
+    if (estacionesActivas.size === 0) return 0;
 
-  // Filtramos las evaluaciones reales en resultadosMap según los filtros activos
-  const dnisPermitidos = new Set(
-    listaEstudiantes
-      .filter((e) => !dniFiltro || e.dni === dniFiltro)
-      .filter((e) => !diaFiltro || normalizarTexto(e.dia) === normalizarTexto(diaFiltro))
-      .map((e) => e.dni)
-  );
+    const dnisPermitidos = new Set(
+      listaEstudiantes
+        .filter((e) => !dniFiltro || e.dni === dniFiltro)
+        .filter((e) => !diaFiltro || normalizarTexto(e.dia) === normalizarTexto(diaFiltro))
+        .map((e) => e.dni)
+    );
 
-  const evaluacionesFiltradas = Object.values(resultadosMap).filter(
-    (r) => estacionesActivas.has(r.estacion) && dnisPermitidos.has(r.dni)
-  );
+    const evaluacionesFiltradas = Object.values(resultadosMap).filter(
+      (r) => estacionesActivas.has(r.estacion) && dnisPermitidos.has(r.dni)
+    );
 
-  if (evaluacionesFiltradas.length === 0) return 0;
+    if (evaluacionesFiltradas.length === 0) return 0;
 
-  const aprobadas = evaluacionesFiltradas.filter(
-    (r) => r.porcentaje >= UMBRAL_APROBACION_ESTACION
-  ).length;
+    const aprobadas = evaluacionesFiltradas.filter(
+      (r) => r.porcentaje >= UMBRAL_APROBACION_ESTACION
+    ).length;
 
-  return Math.round((aprobadas / evaluacionesFiltradas.length) * 100);
-}, [datosCalculados, resultadosMap, listaEstudiantes, dniFiltro, diaFiltro]);
+    return Math.round((aprobadas / evaluacionesFiltradas.length) * 100);
+  }, [datosCalculados, resultadosMap, listaEstudiantes, dniFiltro, diaFiltro]);
 
   if (!hayDatos) {
     return (
@@ -517,6 +514,11 @@ const tasaAprobacion = useMemo(() => {
                 <tr key={i} className="hover:bg-slate-50/50">
                   <td className="px-1 py-1 font-semibold text-slate-700 leading-tight">
                     {d.estacion}
+                    {esEstacionCritica(d.estacion) && (
+                      <span className="ml-1 inline-block text-[7px] font-bold uppercase px-1 py-0.2 rounded bg-rose-100 text-rose-700">
+                        Crítica
+                      </span>
+                    )}
                   </td>
 
                   <td className="px-1 py-1 text-center text-slate-500">
@@ -577,7 +579,7 @@ function VistaPortafolio({ listaEstudiantes, resultadosMap, pfoMap, calcularResu
 
   const resumen = estudiante ? calcularResumenEstudiante(estudiante) : null;
 
-const modulosConEstado = useMemo(() => {
+  const modulosConEstado = useMemo(() => {
     const hoy = new Date();
     hoy.setHours(0, 0, 0, 0);
 
@@ -602,7 +604,6 @@ const modulosConEstado = useMemo(() => {
     });
   }, [historialPfoEstudiante]);
 
-  // Deduce la cohorte automáticamente a partir de la primera fecha de inicio en Rotaciones_PFO
   const cohorteReal = useMemo(() => {
     const primera = historialPfoEstudiante.find((m) => m.desde);
     if (!primera) return estudiante?.cohorte || 'Sin cohorte';
@@ -659,7 +660,7 @@ const modulosConEstado = useMemo(() => {
     });
   };
 
-return (
+  return (
     <div className="space-y-6">
       <div className="bg-white rounded-xl p-5 border border-slate-200 no-imprimir flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
@@ -730,6 +731,7 @@ return (
             <TarjetaMetrica
               etiqueta="Resultado ECOE"
               valor={resumen.resultadoFinal}
+              detalle={resumen.criticaDesaprobada ? `${ESTACION_CRITICA_OBLIGATORIA} < ${UMBRAL_APROBACION_ESTACION}%` : undefined}
               acento={
                 resumen.resultadoFinal === 'Aprobado'
                   ? 'text-emerald-600'
@@ -819,11 +821,6 @@ return (
 }
 
 export default function ECOE({ user }) {
-  // ---------------------------------------------------------------
-  // USUARIO / PERMISOS
-  // Toma el usuario por prop; si no llega, intenta leerlo del storage.
-  // Campos esperados: rol, estacion, nombre.
-  // ---------------------------------------------------------------
   const { esAdmin, userEstacion, nombreUsuario } = useMemo(() => {
     let u = user;
     if (!u) {
@@ -870,6 +867,15 @@ export default function ECOE({ user }) {
   const [dniFiltroAnalisis, setDniFiltroAnalisis] = useState('');
   const [diaFiltroAnalisis, setDiaFiltroAnalisis] = useState('');
 
+  const [historialLocalEvaluador, setHistorialLocalEvaluador] = useState(() => {
+    try {
+      const guardado = localStorage.getItem(STORAGE_HISTORIAL_EVALUADOR);
+      return guardado ? JSON.parse(guardado) : {};
+    } catch {
+      return {};
+    }
+  });
+
   const [colaPendientes, setColaPendientes] = useState(() => {
     try {
       const guardado = localStorage.getItem('ecoe_cola_offline');
@@ -880,6 +886,14 @@ export default function ECOE({ user }) {
   });
   const [sincronizando, setSincronizando] = useState(false);
   const [onlineStatus, setOnlineStatus] = useState(navigator.onLine);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_HISTORIAL_EVALUADOR, JSON.stringify(historialLocalEvaluador));
+    } catch (e) {
+      console.error("Error guardando historial de respuestas en localStorage:", e);
+    }
+  }, [historialLocalEvaluador]);
 
   useEffect(() => {
     const handleOnline = () => setOnlineStatus(true);
@@ -932,11 +946,27 @@ export default function ECOE({ user }) {
     cargarDatos();
   };
 
+  const cargarResultados = async () => {
+    const pedir = (v) => fetch(`${API_URL}?vista=${v}`).then((r) => r.json());
+    if (esAdmin) return pedir('ecoe');
+
+    const estado = await pedir('ecoe_estado').catch(() => null);
+    const filas = estado?.tipo === 'ecoe_estado' ? estado.filas : await pedir('ecoe');
+    return (Array.isArray(filas) ? filas : []).map((f) => ({
+      DNI_Estudiante: f.DNI_Estudiante || f.dni,
+      Estacion: f.Estacion || f.estacion,
+      Evaluador: f.Evaluador || f.evaluador || '',
+      Detalle_Items: f.Detalle_Items || f.detalleItems || '',
+      Observaciones: f.Observaciones || f.observaciones || '',
+      Timestamp: f.Timestamp || f.timestamp || ''
+    }));
+  };
+
   const cargarDatos = async () => {
     setLoadingEcoe(true);
     try {
       const [resultados, config, asignaciones, pfo] = await Promise.all([
-        fetch(`${API_URL}?vista=ecoe`).then((r) => r.json()),
+        cargarResultados(),
         fetch(`${API_URL}?vista=estaciones`).then((r) => r.json()),
         fetch(`${API_URL}?vista=asignaciones`).then((r) => r.json()),
         fetch(`${API_URL}?vista=pfo`).then((r) => r.json()).catch(() => [])
@@ -959,13 +989,12 @@ export default function ECOE({ user }) {
 
   useEffect(() => {
     cargarDatos();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [esAdmin]);
 
   const estacionesConfigMap = useMemo(() => {
     const map = {};
 
-    // Para filas hijas (opciones de color) que vengan con Estacion/Categoria
-    // vacías en la sheet, se heredan de la fila anterior.
     let ultimaEstacion = '';
     let ultimaCategoria = '';
     let ultimoOrdenCategoria = 0;
@@ -975,7 +1004,6 @@ export default function ECOE({ user }) {
       const descripcion = (item.Item_Descripcion || item.item_descripcion || '').toString();
       const puntajeMaxItem = parseFloat(item.Puntaje_Max || item.puntaje_max || 0) || 0;
 
-      // Fila hija de ítem multiopción: código "3.2 a" + descripción "ROJO"/"AMARILLO"/"AZUL"/"VERDE"
       const matchCodigoOpcion = codigo.match(/^(.+?)\s*([a-zA-Z])$/);
       const colorOpcion = matchCodigoOpcion ? detectarColorOpcion(descripcion) : null;
       const esOpcion = !!colorOpcion;
@@ -1030,7 +1058,6 @@ export default function ECOE({ user }) {
       if (esOpcion) {
         it.opciones.push({ color: colorOpcion, puntaje: puntajeMaxItem });
       } else {
-        // Ítem simple o fila padre de un ítem multiopción
         it.descripcion = descripcion;
         it.puntajeMax = puntajeMaxItem;
       }
@@ -1114,9 +1141,6 @@ export default function ECOE({ user }) {
     return Array.from(dias.values()).sort(compararDias);
   }, [listaEstudiantes]);
 
-  // Días disponibles para el filtro del mapa de calor: salen de la hoja de
-  // asignaciones (columna "Dia"). El evaluador solo ve los días en los que
-  // hay alumnos con su estación.
   const listaDiasMapa = useMemo(() => {
     const dias = new Map();
     listaEstudiantes.forEach((est) => {
@@ -1130,7 +1154,6 @@ export default function ECOE({ user }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listaEstudiantes, esAdmin, userEstacion]);
 
-  // Si el día elegido ya no existe (por ejemplo, cambió la hoja), vuelve a "todos".
   useEffect(() => {
     if (filtroDiaEcoe === 'todos') return;
     const existe = listaDiasMapa.some(
@@ -1145,7 +1168,7 @@ export default function ECOE({ user }) {
       const estacion = a.Estacion || a.estacion;
       if (estacion) set.add(estacion);
     });
-    return Array.from(set).sort();
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es-AR', { numeric: true }));
   }, [asignacionesRaw]);
 
   const resultadosMap = useMemo(() => {
@@ -1163,7 +1186,11 @@ export default function ECOE({ user }) {
       let detalle = {};
       try {
         const crudo = item.Detalle_Items || item.detalleItems;
-        detalle = crudo ? JSON.parse(crudo) : {};
+        if (crudo && typeof crudo === 'object') {
+          detalle = crudo;
+        } else if (crudo) {
+          detalle = JSON.parse(crudo);
+        }
       } catch {
         detalle = {};
       }
@@ -1196,7 +1223,7 @@ export default function ECOE({ user }) {
     });
   }, [listaEstacionesTotales, resultadosMap]);
 
-const pfoMap = useMemo(() => {
+  const pfoMap = useMemo(() => {
     const map = {};
     pfoDatos.forEach((item) => {
       const dni = String(item.DNI || item.DNI_Estudiante || item.dni || '').trim();
@@ -1212,7 +1239,6 @@ const pfoMap = useMemo(() => {
       });
     });
 
-    // Ordenamos cada alumno cronológicamente por Fecha Inicio
     Object.values(map).forEach((lista) => {
       lista.sort((a, b) => new Date(a.desde || 0) - new Date(b.desde || 0));
     });
@@ -1220,10 +1246,6 @@ const pfoMap = useMemo(() => {
     return map;
   }, [pfoDatos]);
 
-  // ---------------------------------------------------------------
-  // ESTUDIANTES FILTRADOS
-  // El evaluador (no admin) solo ve alumnos que tengan su estación.
-  // ---------------------------------------------------------------
   const estudiantesFiltrados = listaEstudiantes.filter((est) => {
     const matchS =
       !searchEcoe ||
@@ -1234,11 +1256,7 @@ const pfoMap = useMemo(() => {
     return matchS && matchDia && matchEstacionUsuario;
   });
 
-  // ---------------------------------------------------------------
-  // COLUMNAS DE ESTACIONES (un solo bloque, ya sin duplicados)
-  // ---------------------------------------------------------------
   const columnasEstaciones = useMemo(() => {
-    // Evaluador (no admin): solo su estación
     if (!esAdmin) {
       if (!userEstacion) return [];
       return listaEstacionesTotales.filter(
@@ -1255,35 +1273,29 @@ const pfoMap = useMemo(() => {
     return listaEstacionesTotales.filter((e) => estacionesActivas.has(e));
   }, [esAdmin, userEstacion, filtroEstacionEcoe, estudiantesFiltrados, listaEstacionesTotales]);
 
-  // ---------------------------------------------------------------
-  // REPORTE PDF DEL MAPA DE CALOR
-  // Una tabla por estación con alumno, DNI, día y resultado.
-  // Respeta los filtros activos (día, estación, búsqueda).
-  // ---------------------------------------------------------------
-  const reporteMapa = columnasEstaciones
-    .map((estacion) => {
-      const filas = estudiantesFiltrados
-        .filter((est) => est.estaciones.includes(estacion))
-        .map((est) => ({ est, resultado: resultadosMap[`${est.dni}__${estacion}`] || null }));
-      const evaluados = filas.filter((f) => f.resultado);
-      const aprobados = evaluados.filter((f) => f.resultado.porcentaje >= UMBRAL_APROBACION_ESTACION).length;
-      const promedio = evaluados.length
-        ? Math.round(evaluados.reduce((acc, f) => acc + f.resultado.porcentaje, 0) / evaluados.length)
-        : null;
-      return { estacion, filas, asignados: filas.length, evaluados: evaluados.length, aprobados, promedio };
-    })
-    .filter((g) => g.asignados > 0);
+  const reporteMapa = !esAdmin
+    ? []
+    : estudiantesFiltrados
+        .map((est) => ({
+          est,
+          filas: est.estaciones
+            .filter((estacion) => columnasEstaciones.includes(estacion))
+            .map((estacion) => ({
+              estacion,
+              numero: numeroEstacion(estacion, listaEstacionesTotales),
+              resultado: resultadosMap[`${est.dni}__${estacion}`] || null
+            }))
+            .sort((a, b) => a.numero - b.numero)
+        }))
+        .filter((g) => g.filas.length > 0)
+        .sort((a, b) => a.est.alumno.localeCompare(b.est.alumno, 'es-AR'));
 
-  const totalesReporte = reporteMapa.reduce(
-    (acc, g) => ({
-      asignados: acc.asignados + g.asignados,
-      evaluados: acc.evaluados + g.evaluados,
-      aprobados: acc.aprobados + g.aprobados,
-      suma: acc.suma + g.filas.reduce((a, f) => a + (f.resultado ? f.resultado.porcentaje : 0), 0)
-    }),
-    { asignados: 0, evaluados: 0, aprobados: 0, suma: 0 }
-  );
-  const promedioReporte = totalesReporte.evaluados > 0 ? Math.round(totalesReporte.suma / totalesReporte.evaluados) : null;
+  const filasReporte = reporteMapa.flatMap((g) => g.filas);
+  const evaluadasReporte = filasReporte.filter((f) => f.resultado);
+  const estacionesReporte = new Set(filasReporte.map((f) => f.estacion)).size;
+  const promedioReporte = evaluadasReporte.length
+    ? Math.round(evaluadasReporte.reduce((a, f) => a + f.resultado.porcentaje, 0) / evaluadasReporte.length)
+    : null;
 
   const descripcionFiltrosReporte = [
     filtroDiaEcoe !== 'todos' ? `Día: ${filtroDiaEcoe}` : 'Todos los días',
@@ -1318,6 +1330,9 @@ const pfoMap = useMemo(() => {
     if (!asignada) {
       return { color: 'bg-slate-50 text-slate-300 border border-slate-100', label: '—', notaLabel: '' };
     }
+    if (!esAdmin && resultado !== undefined && resultado !== null) {
+      return { color: 'bg-slate-600 text-white font-bold', label: 'Ya evaluado', notaLabel: '' };
+    }
     if (!resultado) {
       return { color: 'bg-blue-100 text-blue-800 font-medium', label: 'No iniciado', notaLabel: '' };
     }
@@ -1334,13 +1349,20 @@ const pfoMap = useMemo(() => {
     let evaluadas = 0;
     let aprobadas = 0;
     let sumaPorcentajes = 0;
+    let tieneCriticaAsignada = false;
+    let criticaEvaluada = null;
 
     estacionesAsignadas.forEach((estacion) => {
+      const esCritica = esEstacionCritica(estacion);
+      if (esCritica) tieneCriticaAsignada = true;
+
       const r = resultadosMap[`${est.dni}__${estacion}`];
       if (r) {
         evaluadas += 1;
         sumaPorcentajes += r.porcentaje;
-        if (r.porcentaje >= UMBRAL_APROBACION_ESTACION) aprobadas += 1;
+        const aprobadaEstacion = r.porcentaje >= UMBRAL_APROBACION_ESTACION;
+        if (aprobadaEstacion) aprobadas += 1;
+        if (esCritica) criticaEvaluada = aprobadaEstacion;
       }
     });
 
@@ -1348,18 +1370,32 @@ const pfoMap = useMemo(() => {
     const promedio = evaluadas > 0 ? Math.round(sumaPorcentajes / evaluadas) : 0;
     const minAprobar = Math.ceil(totalAsignadas * PORCENTAJE_MIN_ESTACIONES_APROBADAS);
     const completo = evaluadas === totalAsignadas && totalAsignadas > 0;
+    const criticaDesaprobada = tieneCriticaAsignada && criticaEvaluada === false;
 
     let resultadoFinal = 'Incompleto';
-    if (completo) {
+    if (criticaDesaprobada) {
+      resultadoFinal = 'Desaprobado';
+    } else if (completo) {
       resultadoFinal = aprobadas >= minAprobar && promedio >= PROMEDIO_MIN_EXAMEN ? 'Aprobado' : 'Desaprobado';
     }
 
-    return { evaluadas, aprobadas, totalAsignadas, promedio, minAprobar, resultadoFinal };
+    return {
+      evaluadas,
+      aprobadas,
+      totalAsignadas,
+      promedio,
+      minAprobar,
+      resultadoFinal,
+      tieneCriticaAsignada,
+      criticaDesaprobada
+    };
   };
 
-  // ---------------------------------------------------------------
-  // ABRIR ESTUDIANTE: el evaluador solo puede abrir su estación
-  // ---------------------------------------------------------------
+  const yaEvaluado = (dni, estacion) =>
+    !!resultadosMap[`${dni}__${estacion}`] ||
+    !!historialLocalEvaluador[`${dni}_${estacion}`] ||
+    colaPendientes.some((i) => String(i.dni) === String(dni) && i.estacion === estacion);
+
   const abrirEstudiante = (est, estacionInicial) => {
     const estacionesVisibles = est.estaciones.filter(puedeVerEstacion);
     if (estacionesVisibles.length === 0) return;
@@ -1367,14 +1403,45 @@ const pfoMap = useMemo(() => {
     const estacionesDetalle = {};
     estacionesVisibles.forEach((estacion) => {
       const config = estacionesConfigMap[estacion];
+      const claveEvaluacion = `${est.dni}_${estacion}`;
       const resultado = resultadosMap[`${est.dni}__${estacion}`];
-      const itemsPuntaje = {};
+      const respaldoLocal = historialLocalEvaluador[claveEvaluacion];
+      const pendienteCola = colaPendientes.find(
+        (i) => String(i.dni) === String(est.dni) && i.estacion === estacion
+      );
 
+      let detalleGuardado =
+        resultado?.detalle && Object.keys(resultado.detalle).length > 0
+          ? resultado.detalle
+          : respaldoLocal?.detalleItems
+          ? JSON.parse(respaldoLocal.detalleItems)
+          : {};
+      let obsGuardada = resultado?.observaciones || respaldoLocal?.observaciones || '';
+      let evalGuardado = resultado?.evaluador || respaldoLocal?.evaluador || '';
+      let tieneRespuestasPrevias = !!(
+        (resultado?.detalle && Object.keys(resultado.detalle).length > 0) ||
+        respaldoLocal?.detalleItems
+      );
+
+      if (pendienteCola) {
+        try {
+          if (pendienteCola.detalleItems) {
+            detalleGuardado = JSON.parse(pendienteCola.detalleItems);
+            tieneRespuestasPrevias = true;
+          }
+        } catch {
+          // Mantiene detalleGuardado si falla el parseo
+        }
+        obsGuardada = pendienteCola.observaciones ?? obsGuardada;
+        evalGuardado = pendienteCola.evaluador || evalGuardado;
+      }
+
+      const itemsPuntaje = {};
       if (config) {
         config.categorias.forEach((cat) => {
           cat.items.forEach((item) => {
             itemsPuntaje[item.codigo] = normalizarNota(
-              resultado?.detalle?.[item.codigo],
+              detalleGuardado?.[item.codigo],
               item.opciones?.length ? item.opciones.length - 1 : 2
             );
           });
@@ -1383,17 +1450,19 @@ const pfoMap = useMemo(() => {
 
       estacionesDetalle[estacion] = {
         itemsPuntaje,
-        observaciones: resultado?.observaciones || ''
+        observaciones: obsGuardada,
+        evaluador: evalGuardado,
+        tieneRespuestasPrevias
       };
     });
 
     const estacionMeta =
       estacionInicial && estacionesVisibles.includes(estacionInicial)
         ? estacionInicial
-        : estacionesVisibles[0];
-    const resultadoExistente = resultadosMap[`${est.dni}__${estacionMeta}`];
+        : (!esAdmin && estacionesVisibles.find((e) => !yaEvaluado(est.dni, e))) || estacionesVisibles[0];
+    const detalleMeta = estacionesDetalle[estacionMeta];
 
-    setEvaluadorActual(resultadoExistente?.evaluador || nombreUsuario || '');
+    setEvaluadorActual(detalleMeta?.evaluador || nombreUsuario || '');
     setEstacionSeleccionada(estacionMeta);
     setEstudianteSeleccionado({ ...est, estaciones: estacionesVisibles, estacionesDetalle });
   };
@@ -1479,6 +1548,7 @@ const pfoMap = useMemo(() => {
     const estado = porcentaje >= UMBRAL_APROBACION_ESTACION ? 'Aprobado' : 'Desaprobado';
 
     const idEvaluacion = `${dni}_${estacion}`;
+    const detalleSerializado = JSON.stringify(detalle.itemsPuntaje);
 
     const nuevoRegistro = {
       accion: 'guardar_ecoe',
@@ -1492,10 +1562,20 @@ const pfoMap = useMemo(() => {
       porcentajeLogro: porcentaje,
       estado,
       evaluador: evaluadorActual.trim(),
-      detalleItems: JSON.stringify(detalle.itemsPuntaje),
+      detalleItems: detalleSerializado,
       observaciones: detalle.observaciones || '',
       timestamp: new Date().toISOString()
     };
+
+    setHistorialLocalEvaluador((prev) => ({
+      ...prev,
+      [idEvaluacion]: {
+        evaluador: evaluadorActual.trim(),
+        detalleItems: detalleSerializado,
+        observaciones: detalle.observaciones || '',
+        timestamp: nuevoRegistro.timestamp
+      }
+    }));
 
     setEcoeDatos((prev) => {
       const index = prev.findIndex(
@@ -1513,7 +1593,7 @@ const pfoMap = useMemo(() => {
         Puntaje_Max_Estacion: puntajeMax,
         Porcentaje_Logro: porcentaje,
         Estado: estado,
-        Detalle_Items: JSON.stringify(detalle.itemsPuntaje),
+        Detalle_Items: detalleSerializado,
         Observaciones: detalle.observaciones || '',
         Timestamp: nuevoRegistro.timestamp
       };
@@ -1526,8 +1606,6 @@ const pfoMap = useMemo(() => {
       return [...prev, filaActualizada];
     });
 
-    // La cola es el único camino de envío: evita que el mismo registro
-    // se envíe una vez desde aquí y otra desde sincronizarCola().
     setColaPendientes((prev) => [
       ...prev.filter((item) => String(item.idEvaluacion) !== String(idEvaluacion)),
       nuevoRegistro
@@ -1543,12 +1621,6 @@ const pfoMap = useMemo(() => {
     setEstudianteSeleccionado(null);
   };
 
-  // ---------------------------------------------------------------
-  // VISIBILIDAD DEL PUNTAJE
-  // El admin ve todo siempre. El evaluador NO ve puntajes ni porcentajes
-  // mientras evalúa: solo ve el resultado ya guardado de la estación
-  // (evaluación terminada), nunca el cálculo en vivo.
-  // ---------------------------------------------------------------
   const resultadoGuardado = (dni, estacion) => resultadosMap[`${dni}__${estacion}`] || null;
 
   const descargarPDFEstacionActual = () => {
@@ -1755,6 +1827,8 @@ const pfoMap = useMemo(() => {
             />
           </div>
         </div>
+      ) : vista === 'especificaciones' && esAdmin ? (
+        <TablaEspecificaciones apiUrl={API_URL} actualizado={ultimaActualizacion} />
       ) : vista === 'portafolio' && esAdmin ? (
         <VistaPortafolio
           listaEstudiantes={listaEstudiantes}
@@ -1768,7 +1842,10 @@ const pfoMap = useMemo(() => {
         <>
           <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-sm flex flex-wrap items-center gap-4 text-xs no-imprimir">
             <span className="font-bold text-slate-600 uppercase tracking-wider">Leyenda:</span>
-            {BANDAS.map((b, i) => (
+            {!esAdmin && (
+              <div className="flex items-center gap-1.5"><span className="w-3 h-3 rounded bg-slate-600 inline-block"></span><span>Ya evaluado (editable)</span></div>
+            )}
+            {esAdmin && BANDAS.map((b, i) => (
               <div key={i} className="flex items-center gap-1.5">
                 <span className={`w-3 h-3 rounded ${b.bg} inline-block`}></span>
                 <span>
@@ -1778,6 +1855,12 @@ const pfoMap = useMemo(() => {
             ))}
             <div className="flex items-center gap-1.5"><span className="w-3 h-3 rounded bg-blue-100 border border-blue-200 inline-block"></span><span>Asignada, no iniciado</span></div>
             <div className="flex items-center gap-1.5"><span className="w-3 h-3 rounded bg-slate-50 border border-slate-200 inline-block"></span><span>No le corresponde esta estación</span></div>
+            {esAdmin && (
+              <div className="flex items-center gap-1.5 text-rose-700 font-semibold">
+                <span className="w-3 h-3 rounded bg-rose-100 border border-rose-300 inline-block"></span>
+                <span>Estación crítica obligatoria (≥{UMBRAL_APROBACION_ESTACION}%): {ESTACION_CRITICA_OBLIGATORIA}</span>
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-sm space-y-4 no-imprimir">
@@ -1822,9 +1905,10 @@ const pfoMap = useMemo(() => {
               )}
             </div>
 
+            {esAdmin && (
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <p className="text-[11px] text-slate-500">
-                El PDF incluye los resultados por estación según los filtros aplicados.
+                El PDF agrupa los resultados por estudiante según los filtros aplicados.
               </p>
               <button
                 type="button"
@@ -1835,6 +1919,7 @@ const pfoMap = useMemo(() => {
                 📄 Descargar PDF de resultados
               </button>
             </div>
+            )}
           </div>
 
           {estudiantesFiltrados.length === 0 ? (
@@ -1849,17 +1934,21 @@ const pfoMap = useMemo(() => {
                     <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase tracking-wider">
                       <th className="p-3 sticky left-0 bg-slate-50 z-10 ecoe-col-estudiante">Estudiante / Día</th>
                       {columnasEstaciones.map((est, i) => (
-                        <th key={i} className="p-3 text-center min-w-[50px] truncate max-w-[60px]" title={est}>
+                        <th key={i} className="p-3 text-center min-w-[50px] truncate max-w-[60px]" title={esEstacionCritica(est) ? `${est} (Estación crítica obligatoria)` : est}>
                           {est}
                         </th>
                       ))}
-                      <th className="p-3 text-center min-w-[90px]">Resultado</th>
+                      {esAdmin && <th className="p-3 text-center min-w-[90px]">Promedio / Nota</th>}
+                      <th className="p-3 text-center min-w-[90px]">{esAdmin ? 'Resultado' : 'Estado'}</th>
                       <th className="p-3 text-center">Acción</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {estudiantesFiltrados.map((est, idx) => {
                       const resumen = calcularResumenEstudiante(est);
+                      const propias = est.estaciones.filter(puedeVerEstacion);
+                      const finalizado = !esAdmin && propias.every((e) => yaEvaluado(est.dni, e));
+                      const banda = obtenerBanda(resumen.promedio);
                       return (
                         <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
                           <td className="p-3 sticky left-0 bg-white font-bold text-slate-800 z-10 shadow-sm ecoe-col-estudiante">
@@ -1871,13 +1960,18 @@ const pfoMap = useMemo(() => {
                           </td>
                           {columnasEstaciones.map((estacion, eIdx) => {
                             const asignada = est.estaciones.includes(estacion);
-                            const resultado = resultadosMap[`${est.dni}__${estacion}`];
+                            const resultado = resultadosMap[`${est.dni}__${estacion}`]
+                              || (!esAdmin && yaEvaluado(est.dni, estacion) ? {} : undefined);
                             const estado = obtenerEstadoCelda(resultado, asignada);
                             return (
                               <td key={eIdx} className="p-0.5 text-center">
                                 <div
                                   className={`rounded-lg py-0.5 px-0.5 text-[9px] shadow-sm flex flex-col items-center justify-center gap-0 ${asignada ? 'cursor-pointer hover:scale-105' : ''} transition-transform ${estado.color}`}
-                                  title={asignada ? `${estacion}: ${estado.label} (${estado.notaLabel}) — click para evaluar` : `${estacion}: no asignada`}
+                                  title={
+                                    !asignada ? `${estacion}: no asignada`
+                                      : esAdmin && resultado ? `${estacion}: ${estado.label} (${estado.notaLabel}) — click para ver o editar`
+                                      : `${estacion}: ${estado.label} — click para abrir o editar`
+                                  }
                                   onClick={() => asignada && abrirEstudiante(est, estacion)}
                                 >
                                   <span>{estado.label}</span>
@@ -1890,25 +1984,54 @@ const pfoMap = useMemo(() => {
                               </td>
                             );
                           })}
+                          {esAdmin && (
+                            <td className="p-1 text-center">
+                              {resumen.evaluadas > 0 ? (
+                                <div className={`rounded-lg px-2 py-1 text-[11px] font-bold ${banda.bg} ${banda.text}`}>
+                                  {resumen.promedio}% · Nota: {obtenerNotaEscala(resumen.promedio)}
+                                  {resumen.evaluadas < resumen.totalAsignadas && (
+                                    <span className="block text-[9px] font-semibold">
+                                      Parcial: {resumen.evaluadas} de {resumen.totalAsignadas}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                          )}
                           <td className="p-1 text-center">
-                            <span
-                              className={`text-[10px] font-bold px-2 py-1 rounded-lg ${
-                                resumen.resultadoFinal === 'Aprobado'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : resumen.resultadoFinal === 'Desaprobado'
-                                  ? 'bg-rose-50 text-rose-700'
-                                  : 'bg-slate-100 text-slate-500'
-                              }`}
-                            >
-                              {resumen.evaluadas}/{resumen.totalAsignadas} · {resumen.resultadoFinal}
-                            </span>
+                            {esAdmin ? (
+                              <div className="flex flex-col items-center gap-0.5">
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-1 rounded-lg ${
+                                    resumen.resultadoFinal === 'Aprobado'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : resumen.resultadoFinal === 'Desaprobado'
+                                      ? 'bg-rose-50 text-rose-700'
+                                      : 'bg-slate-100 text-slate-500'
+                                  }`}
+                                >
+                                  {resumen.evaluadas}/{resumen.totalAsignadas} · {resumen.resultadoFinal}
+                                </span>
+                                {resumen.criticaDesaprobada && (
+                                  <span className="text-[9px] font-semibold text-rose-600 leading-tight">
+                                    PCR &lt; {UMBRAL_APROBACION_ESTACION}%
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className={`text-[10px] font-bold px-2 py-1 rounded-lg ${finalizado ? 'bg-slate-200 text-slate-700' : 'bg-blue-50 text-blue-700'}`}>
+                                {finalizado ? 'Examen finalizado' : 'Pendiente'}
+                              </span>
+                            )}
                           </td>
                           <td className="p-2 text-center">
                             <button
                               onClick={() => abrirEstudiante(est)}
                               className="bg-blue-50 text-blue-600 hover:bg-blue-100 font-bold px-3 py-1 rounded-lg text-xs transition-colors"
                             >
-                              Evaluar estudiante
+                              {finalizado ? 'Editar evaluación' : 'Evaluar estudiante'}
                             </button>
                           </td>
                         </tr>
@@ -1920,81 +2043,95 @@ const pfoMap = useMemo(() => {
             </div>
           )}
 
-          {/* Reporte para PDF: oculto en pantalla, visible solo al imprimir */}
+          {esAdmin && (
           <div id="contenedor-reporte-mapa" className="ecoe-reporte-mapa">
             <MembretePDF />
 
             <div className="ecoe-reporte-titulo">
-              <h2>Resultados ECOE por estación</h2>
+              <h2>Resultados ECOE por estudiante</h2>
               <p>
                 {descripcionFiltrosReporte} · Emitido el {new Date().toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' })}
               </p>
             </div>
 
             <div className="ecoe-reporte-kpis">
-              <div><span>Estudiantes</span><strong>{estudiantesFiltrados.length}</strong></div>
-              <div><span>Estaciones</span><strong>{reporteMapa.length}</strong></div>
-              <div><span>Evaluaciones</span><strong>{totalesReporte.evaluados}/{totalesReporte.asignados}</strong></div>
+              <div><span>Estudiantes</span><strong>{reporteMapa.length}</strong></div>
+              <div><span>Estaciones</span><strong>{estacionesReporte}</strong></div>
+              <div><span>Evaluaciones</span><strong>{evaluadasReporte.length}/{filasReporte.length}</strong></div>
               <div><span>Promedio general</span><strong>{promedioReporte !== null ? `${promedioReporte}%` : '—'}</strong></div>
             </div>
 
-            {reporteMapa.map((grupo) => (
-              <table key={grupo.estacion} className="ecoe-reporte-tabla">
-                <thead>
-                  <tr className="ecoe-reporte-espaciador"><th colSpan={9}></th></tr>
-                  <tr className="ecoe-reporte-estacion">
-                    <th colSpan={9}>
-                      <span className="ecoe-reporte-estacion-nombre">{grupo.estacion}</span>
-                      <span className="ecoe-reporte-estacion-resumen">
-                        {grupo.evaluados}/{grupo.asignados} evaluados · {grupo.aprobados} aprobados
-                        {grupo.promedio !== null ? ` · Promedio: ${grupo.promedio}%` : ''}
-                      </span>
-                    </th>
-                  </tr>
-                  <tr className="ecoe-reporte-columnas">
-                    <th className="col-num">N°</th>
-                    <th className="col-alumno">Alumno</th>
-                    <th>DNI</th>
-                    <th>Día</th>
-                    <th className="col-centro">Puntaje</th>
-                    <th className="col-centro">%</th>
-                    <th className="col-centro">Nota</th>
-                    <th className="col-centro">Estado</th>
-                    <th>Evaluador/a</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {grupo.filas.map(({ est, resultado }, i) => {
-                    const claseEstado = !resultado
-                      ? 'ecoe-estado-pendiente'
-                      : resultado.porcentaje >= UMBRAL_APROBACION_ESTACION
-                      ? 'ecoe-estado-aprobado'
-                      : 'ecoe-estado-desaprobado';
-                    return (
-                      <tr key={est.dni}>
-                        <td className="col-num">{i + 1}</td>
-                        <td className="col-alumno">{est.alumno}</td>
-                        <td>{est.dni}</td>
-                        <td>{est.dia || 'S/D'}</td>
-                        <td className="col-centro">{resultado ? `${resultado.puntaje}/${resultado.puntajeMax}` : '—'}</td>
-                        <td className="col-centro col-fuerte">{resultado ? `${resultado.porcentaje}%` : '—'}</td>
-                        <td className="col-centro col-fuerte">{resultado ? resultado.notaEscala : '—'}</td>
-                        <td className="col-centro">
-                          <span className={`ecoe-estado ${claseEstado}`}>
-                            {resultado ? resultado.estado : 'Pendiente'}
-                          </span>
-                        </td>
-                        <td>{resultado?.evaluador || '—'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-                <tfoot>
-                  <tr className="ecoe-reporte-espaciador"><td colSpan={9}></td></tr>
-                </tfoot>
-              </table>
-            ))}
+            {reporteMapa.map(({ est, filas }) => {
+              const resumen = calcularResumenEstudiante(est);
+              return (
+                <table key={est.dni} className="ecoe-reporte-tabla ecoe-reporte-alumno">
+                  <thead>
+                    <tr className="ecoe-reporte-espaciador"><th colSpan={9}></th></tr>
+                    <tr className="ecoe-reporte-estacion">
+                      <th colSpan={9}>
+                        <span className="ecoe-reporte-estacion-nombre">{est.alumno}</span>
+                        <span className="ecoe-reporte-estacion-resumen">
+                          {resumen.evaluadas > 0
+                            ? `Promedio: ${resumen.promedio}% · Nota: ${obtenerNotaEscala(resumen.promedio)}`
+                            : 'Promedio: —'}
+                          {resumen.evaluadas < resumen.totalAsignadas
+                            ? ` (parcial: ${resumen.evaluadas} de ${resumen.totalAsignadas} estaciones)`
+                            : ''}
+                          {resumen.criticaDesaprobada
+                            ? ` · Desaprobado por ${ESTACION_CRITICA_OBLIGATORIA} (<${UMBRAL_APROBACION_ESTACION}%)`
+                            : ''}
+                        </span>
+                      </th>
+                    </tr>
+                    <tr className="ecoe-reporte-columnas">
+                      <th className="col-num">N° est.</th>
+                      <th className="col-alumno">Nombre estación</th>
+                      <th>DNI</th>
+                      <th>Día</th>
+                      <th className="col-centro">Puntaje</th>
+                      <th className="col-centro">%</th>
+                      <th className="col-centro">Nota</th>
+                      <th className="col-centro">Estado</th>
+                      <th>Evaluador/a</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filas.map(({ estacion, numero, resultado }) => {
+                      const claseEstado = !resultado
+                        ? 'ecoe-estado-pendiente'
+                        : resultado.porcentaje >= UMBRAL_APROBACION_ESTACION
+                        ? 'ecoe-estado-aprobado'
+                        : 'ecoe-estado-desaprobado';
+                      return (
+                        <tr key={estacion}>
+                          <td className="col-num">{numero}</td>
+                          <td className="col-alumno">
+                            {estacion}
+                            {esEstacionCritica(estacion) ? ' (Crítica)' : ''}
+                          </td>
+                          <td>{est.dni}</td>
+                          <td>{est.dia || 'S/D'}</td>
+                          <td className="col-centro">{resultado ? `${resultado.puntaje}/${resultado.puntajeMax}` : '—'}</td>
+                          <td className="col-centro col-fuerte">{resultado ? `${resultado.porcentaje}%` : '—'}</td>
+                          <td className="col-centro col-fuerte">{resultado ? resultado.notaEscala : '—'}</td>
+                          <td className="col-centro">
+                            <span className={`ecoe-estado ${claseEstado}`}>
+                              {resultado ? resultado.estado : 'Pendiente'}
+                            </span>
+                          </td>
+                          <td>{resultado?.evaluador || '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="ecoe-reporte-espaciador"><td colSpan={9}></td></tr>
+                  </tfoot>
+                </table>
+              );
+            })}
           </div>
+          )}
         </>
       )}
 
@@ -2025,25 +2162,32 @@ const pfoMap = useMemo(() => {
 
             {(() => {
               const resumen = calcularResumenEstudiante(estudianteSeleccionado);
-              if (!esAdmin && resumen.evaluadas === 0) return null;
+              if (!esAdmin) return null;
               return (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                    <p className="text-[10px] font-bold text-slate-500 uppercase">Evaluadas</p>
-                    <p className="text-lg font-black text-slate-800">{resumen.evaluadas}/{resumen.totalAsignadas}</p>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                      <p className="text-[10px] font-bold text-slate-500 uppercase">Evaluadas</p>
+                      <p className="text-lg font-black text-slate-800">{resumen.evaluadas}/{resumen.totalAsignadas}</p>
+                    </div>
+                    <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                      <p className="text-[10px] font-bold text-slate-500 uppercase">Aprobadas</p>
+                      <p className="text-lg font-black text-slate-800">{resumen.aprobadas} <span className="text-xs font-medium text-slate-400">(mín. {resumen.minAprobar})</span></p>
+                    </div>
+                    <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                      <p className="text-[10px] font-bold text-slate-500 uppercase">Promedio</p>
+                      <p className="text-lg font-black text-slate-800">{resumen.promedio}%</p>
+                    </div>
+                    <div className={`rounded-xl p-3 border ${resumen.resultadoFinal === 'Aprobado' ? 'bg-emerald-50 border-emerald-100' : resumen.resultadoFinal === 'Desaprobado' ? 'bg-rose-50 border-rose-100' : 'bg-slate-50 border-slate-100'}`}>
+                      <p className="text-[10px] font-bold text-slate-500 uppercase">Resultado ECOE</p>
+                      <p className="text-lg font-black text-slate-800">{resumen.resultadoFinal}</p>
+                    </div>
                   </div>
-                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                    <p className="text-[10px] font-bold text-slate-500 uppercase">Aprobadas</p>
-                    <p className="text-lg font-black text-slate-800">{resumen.aprobadas} <span className="text-xs font-medium text-slate-400">(mín. {resumen.minAprobar})</span></p>
-                  </div>
-                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                    <p className="text-[10px] font-bold text-slate-500 uppercase">Promedio</p>
-                    <p className="text-lg font-black text-slate-800">{resumen.promedio}%</p>
-                  </div>
-                  <div className={`rounded-xl p-3 border ${resumen.resultadoFinal === 'Aprobado' ? 'bg-emerald-50 border-emerald-100' : resumen.resultadoFinal === 'Desaprobado' ? 'bg-rose-50 border-rose-100' : 'bg-slate-50 border-slate-100'}`}>
-                    <p className="text-[10px] font-bold text-slate-500 uppercase">Resultado ECOE</p>
-                    <p className="text-lg font-black text-slate-800">{resumen.resultadoFinal}</p>
-                  </div>
+                  {resumen.criticaDesaprobada && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold rounded-xl px-3 py-2">
+                      Desaprobado por estación crítica: no alcanzó el mínimo de {UMBRAL_APROBACION_ESTACION}% (Nota 4) en {ESTACION_CRITICA_OBLIGATORIA}.
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -2065,13 +2209,12 @@ const pfoMap = useMemo(() => {
                 {estudianteSeleccionado.estaciones.map((estacion, idx) => {
                   const detalle = estudianteSeleccionado.estacionesDetalle[estacion];
                   const guardado = resultadoGuardado(estudianteSeleccionado.dni, estacion);
-                  // Admin: cálculo en vivo. Evaluador: solo el resultado ya guardado.
                   const { porcentaje, notaEscala } = esAdmin
                     ? puntajeEstacion(estacion, detalle.itemsPuntaje)
-                    : { porcentaje: guardado?.porcentaje ?? 0, notaEscala: guardado?.notaEscala ?? 0 };
+                    : { porcentaje: 0, notaEscala: 0 };
                   const activa = estacionSeleccionada === estacion;
                   const aprobada = porcentaje >= UMBRAL_APROBACION_ESTACION;
-                  const mostrarPuntaje = esAdmin || !!guardado;
+                  const evaluada = !!guardado || yaEvaluado(estudianteSeleccionado.dni, estacion);
                   return (
                     <button
                       key={idx}
@@ -2083,12 +2226,17 @@ const pfoMap = useMemo(() => {
                       }`}
                     >
                       <span>{estacion}</span>
+                      {esEstacionCritica(estacion) && (
+                        <span className={`text-[9px] uppercase px-1.5 py-0.5 rounded ${activa ? 'bg-rose-500 text-white' : 'bg-rose-100 text-rose-700'}`}>
+                          Crítica
+                        </span>
+                      )}
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded flex items-center gap-1 ${
-                          activa ? 'bg-white/20 text-white' : aprobada ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                          activa ? 'bg-white/20 text-white' : !esAdmin ? 'bg-slate-100 text-slate-600' : aprobada ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
                         }`}
                       >
-                        {mostrarPuntaje ? `${porcentaje}% (Nota: ${notaEscala})` : 'Sin evaluar'}
+                        {esAdmin ? `${porcentaje}% (Nota: ${notaEscala})` : evaluada ? 'Ya evaluado · Editable' : 'Sin evaluar'}
                       </span>
                     </button>
                   );
@@ -2099,35 +2247,46 @@ const pfoMap = useMemo(() => {
                 const estacion = estacionSeleccionada;
                 const config = estacionesConfigMap[estacion];
                 const detalle = estudianteSeleccionado.estacionesDetalle[estacion];
+                const yaEstabaEvaluada = !esAdmin && yaEvaluado(estudianteSeleccionado.dni, estacion);
                 const calculoVivo = puntajeEstacion(estacion, detalle.itemsPuntaje);
-                const guardadoSel = resultadoGuardado(estudianteSeleccionado.dni, estacion);
-                const { puntaje, puntajeMax, porcentaje, notaEscala } = esAdmin
-                  ? calculoVivo
-                  : {
-                      puntaje: guardadoSel?.puntaje ?? 0,
-                      puntajeMax: guardadoSel?.puntajeMax ?? calculoVivo.puntajeMax,
-                      porcentaje: guardadoSel?.porcentaje ?? 0,
-                      notaEscala: guardadoSel?.notaEscala ?? 0
-                    };
+                const { puntaje, puntajeMax, porcentaje, notaEscala } = calculoVivo;
                 const aprobada = porcentaje >= UMBRAL_APROBACION_ESTACION;
-                const mostrarPuntaje = esAdmin || !!guardadoSel;
 
                 return (
                   <div className="border border-slate-200 rounded-xl overflow-hidden">
                     <div className="flex items-center justify-between px-4 py-3 bg-slate-50 border-b border-slate-200">
-                      <span className="text-xs font-bold text-slate-800">{estacion}</span>
-                      {mostrarPuntaje ? (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-slate-800">{estacion}</span>
+                        {esEstacionCritica(estacion) && (
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200">
+                            Estación crítica obligatoria (mín. {UMBRAL_APROBACION_ESTACION}%)
+                          </span>
+                        )}
+                      </div>
+                      {esAdmin ? (
                         <span className={`text-[10px] font-bold px-2.5 py-1 rounded-lg ${aprobada ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'}`}>
                           {puntaje}/{puntajeMax} pts · {porcentaje}% — <span className="underline">Nota: {notaEscala}</span>
                         </span>
                       ) : (
-                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-slate-200 text-slate-600">
-                          Evaluación en curso
+                        <span className={`text-[10px] font-bold px-2.5 py-1 rounded-lg ${yaEstabaEvaluada ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-600'}`}>
+                          {yaEstabaEvaluada ? 'Ya evaluado · Modo corrección' : 'Evaluación en curso'}
                         </span>
                       )}
                     </div>
 
                     <div className="p-4 space-y-4">
+                      {yaEstabaEvaluada && (
+                        <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl px-3 py-2 no-imprimir space-y-0.5" role="status">
+                          <p>
+                            Esta estación ya había sido guardada. Podés cambiar las respuestas y tocar <strong>Guardar evaluación</strong> para actualizar el registro.
+                          </p>
+                          {!detalle.tieneRespuestasPrevias && (
+                            <p className="text-[11px] text-amber-800">
+                              Nota: el servidor no devolvió el detalle de ítems previos en este navegador; revisá y marcá las respuestas antes de guardar.
+                            </p>
+                          )}
+                        </div>
+                      )}
                       {config && (
                         <div className="ecoe-estacion-resumen no-imprimir">
                           <div>
@@ -2155,114 +2314,112 @@ const pfoMap = useMemo(() => {
                       ) : (
                         <>
                         {config.categorias.map((cat, catIdx) => {
-  const puntajeCat = puntajeCategoria(cat, detalle.itemsPuntaje);
-  
-  // Paleta ampliada de colores suaves para que soporte cualquier cantidad de secciones borde más oscuro para mayor visibilidad
-  const sectionColors = [
-    "bg-blue-100/90 border-blue-100 text-blue-900",       // Sección 1
-    "bg-emerald-100/90 border-emerald-100 text-emerald-900", // Sección 2
-    "bg-purple-100/90 border-purple-100 text-purple-900",   // Sección 3
-    "bg-amber-100/90 border-amber-100 text-amber-900",     // Sección 4
-    "bg-rose-100/90 border-rose-100 text-rose-900",         // Sección 5
-    "bg-cyan-100/90 border-cyan-100 text-cyan-900",         // Sección 6
-  ];
-  
-  // Si hay más secciones que colores en el array, usamos el módulo (%) para reciclar sin romper
-  const currentStyle = sectionColors[catIdx % sectionColors.length];
+                          const puntajeCat = puntajeCategoria(cat, detalle.itemsPuntaje);
 
-  return (
-    <div key={catIdx} className={`p-3 rounded-xl border ${currentStyle} space-y-2 shadow-sm`}>
-      <div className="flex justify-between items-center">
-        <span className="text-[11px] font-bold uppercase tracking-wide">{cat.nombre}</span>
-        {esAdmin && (
-          <span className="text-[10px] font-semibold opacity-75">{puntajeCat}/{cat.puntajeMaxCategoria} pts</span>
-        )}
-      </div>
-      <div className="space-y-2">
-        {cat.items.map((item, itemIdx) => {
-          const nota = detalle.itemsPuntaje[item.codigo] ?? 0;
-          const esMulti = !!item.opciones && item.opciones.length > 0;
-          const opcionActual = esMulti ? item.opciones[nota] : null;
-          const puntosItem = Math.round(puntosDeItem(item, nota) * 10) / 10;
+                          const sectionColors = [
+                            "bg-blue-100/90 border-blue-100 text-blue-900",
+                            "bg-emerald-100/90 border-emerald-100 text-emerald-900",
+                            "bg-purple-100/90 border-purple-100 text-purple-900",
+                            "bg-amber-100/90 border-amber-100 text-amber-900",
+                            "bg-rose-100/90 border-rose-100 text-rose-900",
+                            "bg-cyan-100/90 border-cyan-100 text-cyan-900",
+                          ];
 
-                                    return (
-                                      <div key={itemIdx} className="bg-slate-50 rounded-lg px-3 py-2 space-y-1.5">
-                                        <div className="flex justify-between items-start gap-2">
-<span className="flex-1 text-xs text-slate-700">
-  {item.codigo ? <span className="font-semibold text-slate-500 mr-1">{item.codigo}</span> : null}
-  <DescripcionItem descripcion={item.descripcion} />
-</span>
-                                          {esAdmin && (
-                                            <span className="text-[10px] font-bold text-slate-400 whitespace-nowrap">{puntosItem}/{item.puntajeMax} pts</span>
-                                          )}
-                                        </div>
-                                        <div className="flex gap-1 no-imprimir">
-                                          {esMulti
-                                            ? item.opciones.map((op, n) => {
-                                                const est = ESTILOS_OPCION[op.color];
-                                                const activo = nota === n;
-                                                return (
-                                                  <button
-                                                    key={op.color}
-                                                    type="button"
-                                                    onClick={() => setNotaItem(estacion, item.codigo, n)}
-                                                    className={`flex-1 rounded-md py-1 font-bold border transition-all leading-tight ${
-                                                      activo ? `${est.activo} ring-2 ring-offset-1 ring-slate-400` : est.inactivo
-                                                    }`}
-                                                  >
-                                                    <span className="block text-[11px]">{est.nombre}</span>
-                                                    {esAdmin && (
-                                                      <span className="block text-[10px] font-semibold opacity-80">{op.puntaje} pts</span>
-                                                    )}
-                                                  </button>
-                                                );
-                                              })
-                                            : [0, 1].map((n) => {
-                                                const iconoLabel = n === 0 ? "❌" : "✅";
-                                                const colorActivo =
-                                                  n === 0
-                                                    ? nota === n ? "bg-red-600 border-red-600 text-white shadow-sm" : "bg-white border-slate-200 hover:bg-red-50"
-                                                    : nota === n ? "bg-emerald-600 border-emerald-600 text-white shadow-sm" : "bg-white border-slate-200 hover:bg-emerald-50";
-                                                return (
-                                                  <button
-                                                    key={n}
-                                                    type="button"
-                                                    onClick={() => setNotaItem(estacion, item.codigo, n)}
-                                                    className={`flex-1 rounded-md py-1.5 text-sm font-bold border transition-all ${colorActivo} ${
-                                                      nota === n ? 'ring-2 ring-offset-1 ring-slate-400' : 'text-slate-500'
-                                                    }`}
-                                                  >
-                                                    {iconoLabel}
-                                                  </button>
-                                                );
-                                              })}
-                                        </div>
-                                        <div className="hidden modo-impresion text-[11px] font-bold text-slate-700">
-                                          {esMulti
-                                            ? `Calificación otorgada: ${opcionActual ? opcionActual.color.toUpperCase() : '—'}${esAdmin ? ` (${puntosItem}/${item.puntajeMax} pts)` : ''}`
-                                            : `Calificación otorgada: ${nota} / 1`}
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
+                          const currentStyle = sectionColors[catIdx % sectionColors.length];
+
+                          return (
+                            <div key={catIdx} className={`p-3 rounded-xl border ${currentStyle} space-y-2 shadow-sm`}>
+                              <div className="flex justify-between items-center">
+                                <span className="text-[11px] font-bold uppercase tracking-wide">{cat.nombre}</span>
+                                {esAdmin && (
+                                  <span className="text-[10px] font-semibold opacity-75">{puntajeCat}/{cat.puntajeMaxCategoria} pts</span>
+                                )}
                               </div>
-                            );
-                          })}
+                              <div className="space-y-2">
+                                {cat.items.map((item, itemIdx) => {
+                                  const nota = detalle.itemsPuntaje[item.codigo] ?? 0;
+                                  const esMulti = !!item.opciones && item.opciones.length > 0;
+                                  const opcionActual = esMulti ? item.opciones[nota] : null;
+                                  const puntosItem = Math.round(puntosDeItem(item, nota) * 10) / 10;
 
-                          <div>
-                            <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">Observaciones de la estación</label>
-                            <textarea
-                              rows={3}
-                              placeholder="Comentarios del docente sobre el desempeño en esta estación..."
-                              value={detalle.observaciones}
-                              onChange={(e) => setObservacionEstacion(estacion, e.target.value)}
-                              className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 resize-none no-imprimir"
-                            />
-                            <div className="hidden modo-impresion text-xs text-slate-700 bg-slate-50 p-2 rounded border border-slate-200">
-                              {detalle.observaciones || 'Sin observaciones registradas.'}
+                                  return (
+                                    <div key={itemIdx} className="bg-slate-50 rounded-lg px-3 py-2 space-y-1.5">
+                                      <div className="flex justify-between items-start gap-2">
+                                        <span className="flex-1 text-xs text-slate-700">
+                                          {item.codigo ? <span className="font-semibold text-slate-500 mr-1">{item.codigo}</span> : null}
+                                          <DescripcionItem descripcion={item.descripcion} />
+                                        </span>
+                                        {esAdmin && (
+                                          <span className="text-[10px] font-bold text-slate-400 whitespace-nowrap">{puntosItem}/{item.puntajeMax} pts</span>
+                                        )}
+                                      </div>
+                                      <div className="flex gap-1 no-imprimir">
+                                        {esMulti
+                                          ? item.opciones.map((op, n) => {
+                                              const est = ESTILOS_OPCION[op.color];
+                                              const activo = nota === n;
+                                              return (
+                                                <button
+                                                  key={op.color}
+                                                  type="button"
+                                                  onClick={() => setNotaItem(estacion, item.codigo, n)}
+                                                  className={`flex-1 rounded-md py-1 font-bold border transition-all leading-tight ${
+                                                    activo ? `${est.activo} ring-2 ring-offset-1 ring-slate-400` : est.inactivo
+                                                  }`}
+                                                >
+                                                  <span className="block text-[11px]">{est.nombre}</span>
+                                                  {esAdmin && (
+                                                    <span className="block text-[10px] font-semibold opacity-80">{op.puntaje} pts</span>
+                                                  )}
+                                                </button>
+                                              );
+                                            })
+                                          : [0, 1].map((n) => {
+                                              const iconoLabel = n === 0 ? "❌" : "✅";
+                                              const colorActivo =
+                                                n === 0
+                                                  ? nota === n ? "bg-red-600 border-red-600 text-white shadow-sm" : "bg-white border-slate-200 hover:bg-red-50"
+                                                  : nota === n ? "bg-emerald-600 border-emerald-600 text-white shadow-sm" : "bg-white border-slate-200 hover:bg-emerald-50";
+                                              return (
+                                                <button
+                                                  key={n}
+                                                  type="button"
+                                                  onClick={() => setNotaItem(estacion, item.codigo, n)}
+                                                  className={`flex-1 rounded-md py-1.5 text-sm font-bold border transition-all ${colorActivo} ${
+                                                    nota === n ? 'ring-2 ring-offset-1 ring-slate-400' : 'text-slate-500'
+                                                  }`}
+                                                >
+                                                  {iconoLabel}
+                                                </button>
+                                              );
+                                            })}
+                                      </div>
+                                      <div className="hidden modo-impresion text-[11px] font-bold text-slate-700">
+                                        {esMulti
+                                          ? `Calificación otorgada: ${opcionActual ? opcionActual.color.toUpperCase() : '—'}${esAdmin ? ` (${puntosItem}/${item.puntajeMax} pts)` : ''}`
+                                          : `Calificación otorgada: ${nota} / 1`}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             </div>
+                          );
+                        })}
+
+                        <div>
+                          <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">Observaciones de la estación</label>
+                          <textarea
+                            rows={3}
+                            placeholder="Comentarios del docente sobre el desempeño en esta estación..."
+                            value={detalle.observaciones}
+                            onChange={(e) => setObservacionEstacion(estacion, e.target.value)}
+                            className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 resize-none no-imprimir"
+                          />
+                          <div className="hidden modo-impresion text-xs text-slate-700 bg-slate-50 p-2 rounded border border-slate-200">
+                            {detalle.observaciones || 'Sin observaciones registradas.'}
                           </div>
+                        </div>
                         </>
                       )}
                     </div>

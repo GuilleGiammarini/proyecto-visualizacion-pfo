@@ -1241,3 +1241,14 @@
     color: #64748b !important;
   }
 }
+
+/* PDF por estudiante: no partir la tabla de un alumno entre dos hojas */
+@media print {
+  #contenedor-reporte-mapa .ecoe-reporte-alumno {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  #contenedor-reporte-mapa .ecoe-reporte-alumno .col-num {
+    width: 38px;
+  }
+}
