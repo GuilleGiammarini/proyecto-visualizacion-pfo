@@ -17,6 +17,7 @@ const PROMEDIO_MIN_EXAMEN = 60;
 const ESTACION_CRITICA_OBLIGATORIA = 'MONITORIZACIÓN CONTINUA Y PCR';
 const ESCALA_ITEM_DEFAULT = 1;
 const NOTA_MAXIMA_ITEM = 1;
+const LIMITE_SEGUNDOS_ESTACION = 10 * 60; // 10 minutos
 
 const MARCA = {
   navy: '#1c3f66',
@@ -44,6 +45,12 @@ const obtenerNotaEscala = (porcentaje) => {
   if (p >= 65) return 5;
   if (p >= 60) return 4;
   return 2;
+};
+
+const formatearCronometro = (segundosTotales) => {
+  const mins = Math.floor(segundosTotales / 60);
+  const secs = segundosTotales % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 };
 
 const normalizarTexto = (texto) => {
@@ -862,6 +869,7 @@ export default function ECOE({ user }) {
   const [evaluadorActual, setEvaluadorActual] = useState('');
   const [guardando, setGuardando] = useState(false);
   const [estadoGuardado, setEstadoGuardado] = useState(null);
+  const [segundosTranscurridos, setSegundosTranscurridos] = useState(0);
 
   const [dniPortafolio, setDniPortafolio] = useState('');
   const [dniFiltroAnalisis, setDniFiltroAnalisis] = useState('');
@@ -886,6 +894,22 @@ export default function ECOE({ user }) {
   });
   const [sincronizando, setSincronizando] = useState(false);
   const [onlineStatus, setOnlineStatus] = useState(navigator.onLine);
+
+  // Minutero de evaluación: inicia al abrir un estudiante y se reinicia si cambia de alumno o estación
+  useEffect(() => {
+    if (!estudianteSeleccionado) {
+      setSegundosTranscurridos(0);
+      return;
+    }
+
+    setSegundosTranscurridos(0);
+    const inicio = Date.now();
+    const intervalo = setInterval(() => {
+      setSegundosTranscurridos(Math.floor((Date.now() - inicio) / 1000));
+    }, 1000);
+
+    return () => clearInterval(intervalo);
+  }, [estudianteSeleccionado?.dni, estacionSeleccionada]);
 
   useEffect(() => {
     try {
@@ -1656,6 +1680,10 @@ export default function ECOE({ user }) {
       });
     });
   };
+
+  const tiempoExcedido = segundosTranscurridos >= LIMITE_SEGUNDOS_ESTACION;
+  const tiempoAdvertencia =
+    segundosTranscurridos >= LIMITE_SEGUNDOS_ESTACION - 120 && !tiempoExcedido;
 
   return (
     <div className="ecoe-root ecoe-container-full space-y-6 py-6">
@@ -2428,7 +2456,7 @@ export default function ECOE({ user }) {
               })()}
             </div>
 
-            <div className="flex justify-between items-center pt-4 border-t border-slate-100">
+            <div className="flex flex-wrap justify-between items-center gap-3 pt-4 border-t border-slate-100">
               <button
                 onClick={descargarPDFEstacionActual}
                 className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-4 py-2.5 rounded-xl text-xs transition-colors flex items-center gap-1.5 no-imprimir shadow-sm"
@@ -2436,7 +2464,29 @@ export default function ECOE({ user }) {
                 📄 Descargar PDF Estación
               </button>
 
-              <div className="flex gap-3 no-imprimir">
+              <div className="flex items-center gap-3 no-imprimir">
+                <div
+                  role="timer"
+                  aria-live="off"
+                  title="Tiempo transcurrido en la estación (referencia máxima: 10:00 min)"
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold tabular-nums transition-colors ${
+                    tiempoExcedido
+                      ? 'bg-rose-50 border-rose-300 text-rose-700 animate-pulse'
+                      : tiempoAdvertencia
+                      ? 'bg-amber-50 border-amber-300 text-amber-800'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <span aria-hidden="true">⏱</span>
+                  <span>{formatearCronometro(segundosTranscurridos)}</span>
+                  <span className="text-[10px] font-semibold opacity-75">/ 10:00</span>
+                  {tiempoExcedido && (
+                    <span className="text-[10px] font-extrabold uppercase tracking-wide ml-0.5">
+                      (+10 min)
+                    </span>
+                  )}
+                </div>
+
                 <button
                   onClick={() => setEstudianteSeleccionado(null)}
                   className="bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold px-4 py-2.5 rounded-xl text-xs transition-colors"
